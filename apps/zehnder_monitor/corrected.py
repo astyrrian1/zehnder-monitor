@@ -338,13 +338,18 @@ def conditioned_comparison(sample, selected, history, now, window_seconds=900):
                if item.get('reference_key') == reference_key
                and cutoff <= datetime.fromisoformat(item['reported_at']) <= now]
     fingerprint = sample.get('fingerprint')
-    if fingerprint and not any(item['fingerprint'] == fingerprint for item in history):
+    reported_at = datetime.fromisoformat(sample['reported_at'])
+    if (fingerprint and cutoff <= reported_at <= now
+            and not any(item['fingerprint'] == fingerprint for item in history)):
         history.append({**sample, 'reference_key': reference_key})
     if len(history) < 5:
         return None, history
-    values = [calculate_reference_change(item, selected) for item in history]
-    keys = set.intersection(*(set(item) for item in values))
-    return {key: statistics.median(item[key] for item in values) for key in keys}, history
+    by_metric = {}
+    for item in history:
+        for key, value in calculate_reference_change(item, selected).items():
+            by_metric.setdefault(key, []).append(value)
+    return {key: statistics.median(values) for key, values in by_metric.items()
+            if len(values) >= 5}, history
 
 
 def hourly_sfp_trend(reports, cycle_id, point, now):
