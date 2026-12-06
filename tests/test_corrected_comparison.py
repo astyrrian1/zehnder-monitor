@@ -53,6 +53,62 @@ class ComparisonTests(unittest.TestCase):
             result, samples = conditioned_comparison(report, ref, samples, t + timedelta(minutes=i))
         self.assertAlmostEqual(result['sfp_change_pct'], 0, places=2)
 
+    def test_each_optional_metric_qualifies_after_five_usable_reports(self):
+        ref = select_reference(self.calibration, 'Medium', 350, 350)
+        start = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        for source, key, expected, independent in (
+            ('supply_rpm', 'supply_rpm_flow_change_pct', 10, 'supply_duty_change_pp'),
+            ('supply_duty', 'supply_duty_change_pp', 2, 'supply_rpm_flow_change_pct'),
+        ):
+            with self.subTest(source=source):
+                history = []
+                for minute in range(6):
+                    at = start + timedelta(minutes=minute)
+                    sample = {**self.sample, 'fingerprint': str(minute), 'reported_at': at.isoformat()}
+                    if minute == 1:
+                        sample[source] = None
+                    result, history = conditioned_comparison(sample, ref, history, at)
+                    if minute == 4:
+                        self.assertNotIn(key, result)
+                        self.assertIn(independent, result)
+                        self.assertIn('sfp_change_pct', result)
+                self.assertIn(key, result, 'Five usable observations remain in the same reference window')
+                self.assertAlmostEqual(result[key], expected, places=3)
+
+    def test_out_of_window_report_cannot_be_the_fifth_observation(self):
+        ref = select_reference(self.calibration, 'Medium', 350, 350)
+        now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        history = []
+        for seconds in (4, 3, 2, 1):
+            at = now - timedelta(seconds=seconds)
+            sample = {**self.sample, 'reported_at': at.isoformat(), 'fingerprint': str(seconds)}
+            _, history = conditioned_comparison(sample, ref, history, at)
+        for seconds in (-901, 1):
+            with self.subTest(offset_seconds=seconds):
+                outside = now + timedelta(seconds=seconds)
+                sample = {**self.sample, 'reported_at': outside.isoformat(), 'fingerprint': 'outside'}
+                result, kept = conditioned_comparison(sample, ref, history, now)
+                self.assertIsNone(result)
+                self.assertEqual(len(kept), 4)
+
+    def test_replays_and_other_reference_windows_cannot_qualify_a_comparison(self):
+        ref = select_reference(self.calibration, 'Medium', 350, 350)
+        now = datetime(2026, 12, 6, 12, tzinfo=timezone.utc)
+        history = []
+        for minute in range(4):
+            at = now + timedelta(minutes=minute)
+            sample = {**self.sample, 'fingerprint': str(minute), 'reported_at': at.isoformat()}
+            _, history = conditioned_comparison(sample, ref, history, at)
+        result, kept = conditioned_comparison(sample, ref, history, at)
+        self.assertIsNone(result)
+        self.assertEqual(len(kept), 4)
+        for change in ({'cycle_id': 'cycle-b'}, {'point': 'Medium:375'}):
+            with self.subTest(change=change):
+                sample = {**sample, 'fingerprint': 'new'}
+                result, kept = conditioned_comparison(sample, {**ref, **change}, history, at)
+                self.assertIsNone(result)
+                self.assertEqual(len(kept), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
