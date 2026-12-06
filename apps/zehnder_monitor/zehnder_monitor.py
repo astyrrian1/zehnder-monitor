@@ -29,9 +29,9 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 try:
-    from corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
+    from corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
 except ImportError:
-    from .corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
+    from .corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
 
 try:
     from capability import (
@@ -1324,7 +1324,7 @@ class ZehnderMonitor(hass.Hass):
                 "state_topic": "zehnder/monitor/v2/state",
                 "value_template": "{{ value_json.comparison.sfp_change_pct }}",
                 "json_attributes_topic": "zehnder/monitor/v2/state",
-                "json_attributes_template": "{{ {'quality': value_json.comparison.quality, 'selected_reference': value_json.comparison.selected_reference, 'window_count': value_json.comparison.window_count, 'window_minutes': 15} | tojson }}",
+                "json_attributes_template": "{{ {'quality': value_json.comparison.quality, 'selected_reference': value_json.comparison.selected_reference, 'window_count': value_json.comparison.window_count, 'sample_counts': value_json.comparison.sample_counts, 'window_minutes': 15} | tojson }}",
                 "availability_topic": "zehnder/monitor/v2/state",
                 "availability_template": "{{ 'online' if value_json.comparison.sfp_change_pct is not none else 'offline' }}",
                 "unit_of_measurement": "%",
@@ -1340,7 +1340,7 @@ class ZehnderMonitor(hass.Hass):
                 "state_topic": "zehnder/monitor/v2/state",
                 "value_template": "{{ value_json.comparison.quality }}",
                 "json_attributes_topic": "zehnder/monitor/v2/state",
-                "json_attributes_template": "{{ {'selected_reference': value_json.comparison.selected_reference, 'window_count': value_json.comparison.window_count, 'window_minutes': 15} | tojson }}",
+                "json_attributes_template": "{{ {'selected_reference': value_json.comparison.selected_reference, 'window_count': value_json.comparison.window_count, 'sample_counts': value_json.comparison.sample_counts, 'window_minutes': 15} | tojson }}",
                 "expire_after": 180,
                 "device": {"identifiers": ["zehnder_monitor_v2"], "name": "Zehnder Monitor v2"},
             }), retain=True)
@@ -1453,6 +1453,7 @@ class ZehnderMonitor(hass.Hass):
             sample = self.v2_last_sample
         calibration = getattr(self, "v2_state", self._corrected_defaults())["calibration"]
         comparison = {"quality": "unavailable", "selected_reference": None, "window_count": 0,
+                      "sample_counts": {"sfp": 0, "duty": 0, "rpm": 0},
                       "sfp_change_pct": None, "supply_duty_change_pp": None,
                       "exhaust_duty_change_pp": None, "supply_rpm_flow_change_pct": None,
                       "exhaust_rpm_flow_change_pct": None}
@@ -1476,9 +1477,16 @@ class ZehnderMonitor(hass.Hass):
                         datetime.fromisoformat(result["calculated_at"]),
                         int(self.args.get("test_comparison_window_seconds", 900)) if self.args.get("isolated_test_mode") else 900,
                     )
+                    changes = [calculate_reference_change(observation, selected)
+                               for observation in self.v2_comparison_samples]
+                    comparison["window_count"] = len(changes)
+                    comparison["sample_counts"] = {
+                        "sfp": len(changes),
+                        "duty": sum("supply_duty_change_pp" in change for change in changes),
+                        "rpm": sum("supply_rpm_flow_change_pct" in change for change in changes),
+                    }
                 else:
                     values = None
-                comparison["window_count"] = len(getattr(self, "v2_comparison_samples", []))
                 if values is None:
                     comparison["quality"] = "warming_up" if eligible else "ineligible"
                 else:
