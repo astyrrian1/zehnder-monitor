@@ -1,7 +1,9 @@
 """Recovery evidence must represent fresh temperature sets, not airflow ticks."""
+import csv
 import json
 import unittest
 from datetime import timedelta
+from pathlib import Path
 from test_zehnder_monitor import ZehnderMonitor
 from test_v2_audit_regressions import T, inputs
 
@@ -99,6 +101,33 @@ class RecoveryEvidenceTests(unittest.TestCase):
         self.sources['fan_level']['value']='Medium'
         self.sources['outdoor_temp']['value']='unknown'
         self.assertEqual(self.publish(603)['display']['state'], 'unavailable')
+
+    def test_replay_recorded_32_minute_temperature_gap(self):
+        path = Path(__file__).parent / 'fixtures' / 'thermal_report_gap.csv'
+        last_current = None
+        held_ticks = 0
+        with path.open() as fixture:
+            for row in csv.DictReader(fixture):
+                tick = int(row['tick_s'])
+                self.report(('bypass', 'supply_flow', 'exhaust_flow'), tick)
+                for key in TEMPS:
+                    self.sources[key].update(value=float(row[key + '_f']), unit='°F')
+                    self.report((key,), int(row[key + '_report_s']))
+                result = self.publish(tick)
+                display = result['display']
+                if 240 <= tick < 2160:
+                    self.assertEqual(display['state'], 'last_known')
+                    self.assertEqual(display['pct'], 82.8)
+                    self.assertEqual(display['reported_at'], last_current['reported_at'])
+                    self.assertEqual(display['calculated_at'], last_current['calculated_at'])
+                    self.assertIsNone(result['raw_pct'])
+                    held_ticks += 1
+                else:
+                    self.assertEqual(display['state'], 'current')
+                    last_current = display
+                    if tick == 2160:
+                        self.assertEqual(result['raw_pct'], 83.9)
+        self.assertEqual(held_ticks, 31)  # Recorder had no publication at minute 31.
 
     def test_cached_reconnect_requires_post_snapshot_temperature_observations(self):
         self.publish(0)
