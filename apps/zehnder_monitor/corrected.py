@@ -191,14 +191,12 @@ def evaluate_recovery_inputs(inputs, calculated_at):
         result.update(quality="unsupported", reason="unknown_bypass")
         return result
     values = {}
-    for key in ("bypass", "supply_temp", "outdoor_temp", "extract_temp", "supply_flow", "exhaust_flow"):
+    for key in ("bypass", "supply_flow", "exhaust_flow"):
         value, quality, reason = (validate_bypass(inputs, now) if key == "bypass"
                                   else _validate_dynamic(inputs, key, now))
         if quality != "current":
             result.update(quality=quality, reason=reason)
             return result
-        if key.endswith("_temp") and inputs[key]["unit"] in ("°F", "F"):
-            value = (value - 32) * 5 / 9
         values[key] = value
     if values["bypass"] >= 5:
         result.update(quality="unsupported", reason="bypass_open")
@@ -210,12 +208,25 @@ def evaluate_recovery_inputs(inputs, calculated_at):
     if not isinstance(mode, dict) or mode.get("value") not in ("Low", "Medium"):
         result.update(quality="unsupported", reason="unsupported_fan_level")
         return result
+    stale = None
+    for key in ("supply_temp", "outdoor_temp", "extract_temp"):
+        value, quality, reason = _validate_dynamic(inputs, key, now)
+        if quality == "stale":
+            stale = stale or reason
+            value = float(inputs[key]["value"])
+        elif quality != "current":
+            result.update(quality=quality, reason=reason)
+            return result
+        values[key] = (value - 32) * 5 / 9 if inputs[key]["unit"] in ("°F", "F") else value
     temperatures = {key: values[key] for key in ("supply_temp", "outdoor_temp", "extract_temp")}
-    result["temperatures_c"] = temperatures
     delta = values["extract_temp"] - values["outdoor_temp"]
     if abs(delta) < 5:
         result.update(quality="unsupported", reason="small_temperature_difference")
         return result
+    if stale:
+        result.update(quality="stale", reason=stale)
+        return result
+    result["temperatures_c"] = temperatures
     ratio = (values["supply_temp"] - values["outdoor_temp"]) / delta * 100
     result["apparent_sensible_recovery_pct"] = ratio
     if ratio < 0 or ratio > 100:
@@ -225,14 +236,27 @@ def evaluate_recovery_inputs(inputs, calculated_at):
     return result
 
 
-def conditioned_recovery(raw_pct, fingerprint, now, history, window_seconds=900, reported_at=None):
-    """Historical median stays labeled as history when current raw is missing."""
+def conditioned_recovery(raw_pct, fingerprint, now, history, window_seconds=900, reported_at=None, source_reports=None):
+    """Accept a new thermal set only after every temperature has reported again.
+
+    Date samples by their oldest input, so an active sensor cannot refresh
+    cached temperatures. Historical medians remain separate from current raw.
+    """
     from datetime import timedelta
     cutoff = now - timedelta(seconds=window_seconds)
     history = [item for item in history
                if cutoff <= datetime.fromisoformat(item['reported_at']) <= now]
-    if raw_pct is not None and fingerprint and not any(item['fingerprint'] == fingerprint for item in history):
-        history.append({'fingerprint': fingerprint, 'reported_at': reported_at or now.isoformat(), 'value': raw_pct})
+    report_time = datetime.fromisoformat(reported_at) if reported_at else now
+    previous = history[-1].get('source_reports', {}) if history else {}
+    new_thermal_set = source_reports is None or all(
+        key not in previous or datetime.fromisoformat(stamp) > datetime.fromisoformat(previous[key])
+        for key, stamp in source_reports.items()
+    )
+    if (raw_pct is not None and fingerprint and cutoff <= report_time <= now
+            and new_thermal_set
+            and not any(item['fingerprint'] == fingerprint for item in history)):
+        history.append({'fingerprint': fingerprint, 'reported_at': report_time.isoformat(),
+                        'value': raw_pct, 'source_reports': dict(source_reports or {})})
     if len(history) < 5:
         return None, history
     return statistics.median(item['value'] for item in history), history
@@ -325,13 +349,18 @@ def conditioned_comparison(sample, selected, history, now, window_seconds=900):
                if item.get('reference_key') == reference_key
                and cutoff <= datetime.fromisoformat(item['reported_at']) <= now]
     fingerprint = sample.get('fingerprint')
-    if fingerprint and not any(item['fingerprint'] == fingerprint for item in history):
+    reported_at = datetime.fromisoformat(sample['reported_at'])
+    if (fingerprint and cutoff <= reported_at <= now
+            and not any(item['fingerprint'] == fingerprint for item in history)):
         history.append({**sample, 'reference_key': reference_key})
     if len(history) < 5:
         return None, history
-    values = [calculate_reference_change(item, selected) for item in history]
-    keys = set.intersection(*(set(item) for item in values))
-    return {key: statistics.median(item[key] for item in values) for key in keys}, history
+    by_metric = {}
+    for item in history:
+        for key, value in calculate_reference_change(item, selected).items():
+            by_metric.setdefault(key, []).append(value)
+    return {key: statistics.median(values) for key, values in by_metric.items()
+            if len(values) >= 5}, history
 
 
 def hourly_sfp_trend(reports, cycle_id, point, now):

@@ -47,7 +47,11 @@ def main():
     assert (datetime.now(timezone.utc) - calculated).total_seconds() <= 125
     for key in ('power', 'supply_flow', 'exhaust_flow'):
         assert inputs[key]['reported_at']
-    assert calibration['state'] == 'awaiting_confirmation', calibration['state']
+    stages = {'awaiting_confirmation', 'settling', 'learning', 'partial', 'qualified'}
+    assert calibration['state'] in stages, calibration['state']
+    expected_stage = os.environ.get('ZMON_EXPECT_CALIBRATION')
+    if expected_stage:
+        assert calibration['state'] == expected_stage, (calibration['state'], expected_stage)
     print(json.dumps({'result': 'pass', 'watts': watts, 'supply_m3h': supply,
                       'exhaust_m3h': exhaust, 'corrected_sfp': actual,
                       'expected_sfp': round(expected, 6),

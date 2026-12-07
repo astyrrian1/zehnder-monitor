@@ -35,7 +35,11 @@ replacement. Missing or unvisited references leave comparisons unavailable.
 Current fan-effort comparison requires the same cycle and fan level, with both
 flows within ±5% of the reference medians. The dashboard shows signed SFP,
 duty, and RPM-per-flow changes. A 15-minute current window needs five accepted
-observations. A seven-day trend needs 24 nonempty UTC hourly medians spanning
+observations for each metric. Intermittent missing RPM or duty readings drop
+out of that metric's median. Older or future observations cannot qualify it.
+The passive live check accepts each recognized calibration phase. Set
+`ZMON_EXPECT_CALIBRATION=awaiting_confirmation` to check a fresh installation.
+A seven-day trend needs 24 nonempty UTC hourly medians spanning
 72 hours and reports W/(m³/s)/day. No corrected filter-capacity percentage or
 remaining-life estimate is made.
 
