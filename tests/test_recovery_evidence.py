@@ -86,5 +86,35 @@ class RecoveryEvidenceTests(unittest.TestCase):
         self.assertEqual(result['conditioned_count'], 0)
         self.assertIsNone(result['conditioned_pct'])
 
+    def test_last_known_only_for_thermal_age(self):
+        initial = self.publish(0)['display']
+        self.assertEqual(initial['state'], 'current')
+        self.report(('bypass', 'supply_flow', 'exhaust_flow', 'outdoor_temp', 'supply_temp'), 601)
+        held = self.publish(601)
+        self.assertEqual(held['display'], {**initial, 'state':'last_known', 'age_seconds':601})
+        self.assertIsNone(held['raw_pct'])
+        self.assertEqual(held['reason'], 'stale_extract_temp')
+        self.sources['fan_level']['value']='High'
+        self.assertEqual(self.publish(602)['display']['state'], 'unavailable')
+        self.sources['fan_level']['value']='Medium'
+        self.sources['outdoor_temp']['value']='unknown'
+        self.assertEqual(self.publish(603)['display']['state'], 'unavailable')
+
+    def test_cached_reconnect_requires_post_snapshot_temperature_observations(self):
+        self.publish(0)
+        self.sources['status']['value']='off'
+        self.assertEqual(self.publish(1)['display']['state'], 'unavailable')
+        self.sources['status']['value']='on'
+        self.report(('status', 'bypass', *TEMPS), 2)
+        self.assertIsNone(self.publish(2)['raw_pct'])
+        self.report(TEMPS, 5)  # HA re-stamped a cached snapshot
+        self.assertIsNone(self.publish(5)['raw_pct'])
+        for i,key in enumerate(TEMPS,10):
+            self.sources[key]['value']+=0.1
+            self.report((key,),i)
+            out=self.publish(i)
+            self.assertEqual(out['display']['state'], 'current' if key == TEMPS[-1] else 'unavailable')
+            self.assertEqual(out['conditioned_count'], int(key == TEMPS[-1]))
+
 if __name__ == '__main__':
     unittest.main()
