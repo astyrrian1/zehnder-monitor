@@ -191,14 +191,12 @@ def evaluate_recovery_inputs(inputs, calculated_at):
         result.update(quality="unsupported", reason="unknown_bypass")
         return result
     values = {}
-    for key in ("bypass", "supply_temp", "outdoor_temp", "extract_temp", "supply_flow", "exhaust_flow"):
+    for key in ("bypass", "supply_flow", "exhaust_flow"):
         value, quality, reason = (validate_bypass(inputs, now) if key == "bypass"
                                   else _validate_dynamic(inputs, key, now))
         if quality != "current":
             result.update(quality=quality, reason=reason)
             return result
-        if key.endswith("_temp") and inputs[key]["unit"] in ("°F", "F"):
-            value = (value - 32) * 5 / 9
         values[key] = value
     if values["bypass"] >= 5:
         result.update(quality="unsupported", reason="bypass_open")
@@ -210,12 +208,25 @@ def evaluate_recovery_inputs(inputs, calculated_at):
     if not isinstance(mode, dict) or mode.get("value") not in ("Low", "Medium"):
         result.update(quality="unsupported", reason="unsupported_fan_level")
         return result
+    stale = None
+    for key in ("supply_temp", "outdoor_temp", "extract_temp"):
+        value, quality, reason = _validate_dynamic(inputs, key, now)
+        if quality == "stale":
+            stale = stale or reason
+            value = float(inputs[key]["value"])
+        elif quality != "current":
+            result.update(quality=quality, reason=reason)
+            return result
+        values[key] = (value - 32) * 5 / 9 if inputs[key]["unit"] in ("°F", "F") else value
     temperatures = {key: values[key] for key in ("supply_temp", "outdoor_temp", "extract_temp")}
-    result["temperatures_c"] = temperatures
     delta = values["extract_temp"] - values["outdoor_temp"]
     if abs(delta) < 5:
         result.update(quality="unsupported", reason="small_temperature_difference")
         return result
+    if stale:
+        result.update(quality="stale", reason=stale)
+        return result
+    result["temperatures_c"] = temperatures
     ratio = (values["supply_temp"] - values["outdoor_temp"]) / delta * 100
     result["apparent_sensible_recovery_pct"] = ratio
     if ratio < 0 or ratio > 100:

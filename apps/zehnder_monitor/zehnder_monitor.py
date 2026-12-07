@@ -29,9 +29,9 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 try:
-    from corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
+    from corrected import MAX_REPORT_AGE_SECONDS, UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
 except ImportError:
-    from .corrected import UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
+    from .corrected import MAX_REPORT_AGE_SECONDS, UNITS, _validate_dynamic, evaluate_sfp, evaluate_fan_effort, evaluate_recovery_inputs, evaluate_sampling_eligibility, select_reference, calculate_reference_change, conditioned_comparison, hourly_sfp_trend, conditioned_recovery
 
 try:
     from capability import (
@@ -164,6 +164,7 @@ class ZehnderMonitor(hass.Hass):
         self.v2_recent_samples = []
         self.v2_comparison_samples = []
         self.v2_recovery_samples = []
+        self.recovery_started_at = self._corrected_now()
 
         loaded_baselines = self._load_json(self.BASELINE_FILE, self._defaults())
         self.baselines = self._migrate_baselines(loaded_baselines)
@@ -1243,6 +1244,44 @@ class ZehnderMonitor(hass.Hass):
     # MQTT
     # =================================================================
 
+    def _thermal_connection_ready(self, inputs, now):
+        """A reconnect snapshot can give cached values new HA timestamps."""
+        status = inputs.get("status") or {}
+        if status.get("value") != "on":
+            self.thermal_connection = None
+            self.thermal_pending = {}
+            return False
+
+        epoch = status.get("connected_at")
+        try:
+            connected = datetime.fromisoformat(epoch)
+            if connected.tzinfo is None or connected > now:
+                raise ValueError("Invalid connection timestamp")
+        except (TypeError, ValueError):
+            self.thermal_connection = None
+            return False
+        previous = getattr(self, "thermal_connection", epoch)
+        started = getattr(self, "recovery_started_at", None)
+        self.thermal_connection = epoch
+        if previous != epoch or started is not None:
+            self.recovery_started_at = None
+            recent = started is not None and (started - connected).total_seconds() <= MAX_REPORT_AGE_SECONDS
+            if previous != epoch or recent:
+                self.thermal_pending = dict.fromkeys(("supply_temp", "extract_temp", "outdoor_temp"))
+
+        pending = getattr(self, "thermal_pending", {})
+        for key, baseline in list(pending.items()):
+            source = inputs.get(key) or {}
+            value, quality, _ = _validate_dynamic(inputs, key, now)
+            if quality != "current" or datetime.fromisoformat(source["reported_at"]) < connected:
+                continue
+            sample = (value, source["reported_at"])
+            if baseline is None:
+                pending[key] = sample
+            elif value != baseline[0] and datetime.fromisoformat(sample[1]) > datetime.fromisoformat(baseline[1]):
+                del pending[key]
+        return not pending
+
     def _publish_corrected_sfp(self):
         """Publish a separate SFP reading with its exact source measurements."""
         inputs = {}
@@ -1410,7 +1449,7 @@ class ZehnderMonitor(hass.Hass):
                 "default_entity_id": "sensor.zehnder_corrected_recovery_quality",
                 "state_topic": "zehnder/monitor/v2/state", "value_template": "{{ value_json.recovery.quality }}",
                 "json_attributes_topic": "zehnder/monitor/v2/state",
-                "json_attributes_template": "{{ {'reason': value_json.recovery.reason, 'conditioned_state': value_json.recovery.conditioned_state, 'conditioned_count': value_json.recovery.conditioned_count, 'last_reported_at': value_json.recovery.last_reported_at, 'age_seconds': value_json.recovery.age_seconds, 'conditioned_last_reported_at': value_json.recovery.conditioned_last_reported_at, 'conditioned_age_seconds': value_json.recovery.conditioned_age_seconds, 'temperature_reported_at': value_json.recovery.temperature_reported_at, 'window_seconds': value_json.recovery.window_seconds, 'temperatures_c': value_json.recovery.temperatures_c} | tojson }}",
+                "json_attributes_template": "{{ {'display': value_json.recovery.display, 'reason': value_json.recovery.reason, 'conditioned_state': value_json.recovery.conditioned_state, 'conditioned_count': value_json.recovery.conditioned_count, 'last_reported_at': value_json.recovery.last_reported_at, 'age_seconds': value_json.recovery.age_seconds, 'conditioned_last_reported_at': value_json.recovery.conditioned_last_reported_at, 'conditioned_age_seconds': value_json.recovery.conditioned_age_seconds, 'temperature_reported_at': value_json.recovery.temperature_reported_at, 'window_seconds': value_json.recovery.window_seconds, 'temperatures_c': value_json.recovery.temperatures_c} | tojson }}",
                 "expire_after": 180,
                 "device": {"identifiers": ["zehnder_monitor_v2"], "name": "Zehnder Monitor v2"},
             }), retain=True)
@@ -1419,7 +1458,13 @@ class ZehnderMonitor(hass.Hass):
         if hasattr(self, "v2_state"):
             self._observe_corrected_timer(inputs.get("filter_days"))
         fan_effort = evaluate_fan_effort(inputs, result["calculated_at"])
+        now = datetime.fromisoformat(result["calculated_at"])
         recovery = evaluate_recovery_inputs(inputs, result["calculated_at"])
+        if not self._thermal_connection_ready(inputs, now):
+            self.v2_recovery_samples = []
+            reason = "awaiting_post_connection_temperatures" if (inputs.get("status") or {}).get("value") == "on" else "device_offline"
+            if inputs.get("status") or recovery["quality"] in ("current", "stale"):
+                recovery.update(quality="unavailable", reason=reason, apparent_sensible_recovery_pct=None, temperatures_c=None)
         eligible, eligibility_reason, recent = evaluate_sampling_eligibility(
             inputs, result, getattr(self, "v2_recent_samples", []), result["calculated_at"]
         )
@@ -1523,7 +1568,6 @@ class ZehnderMonitor(hass.Hass):
             {key: inputs.get(key) for key in recovery_keys}, sort_keys=True
         ).encode()).hexdigest()
         current_recovery = recovery["apparent_sensible_recovery_pct"] if recovery["quality"] == "current" else None
-        now = datetime.fromisoformat(result["calculated_at"])
         temperature_reports = {key: inputs[key]["reported_at"] for key in recovery_keys} if recovery["temperatures_c"] else None
         source_reported = min(temperature_reports.values(), key=datetime.fromisoformat) if temperature_reports else None
         recovery_window = int(self.args.get("test_recovery_window_seconds", 900)) if getattr(self, "args", {}).get("isolated_test_mode") else 900
@@ -1535,7 +1579,21 @@ class ZehnderMonitor(hass.Hass):
         conditioned_reported = self.v2_recovery_samples[-1]["reported_at"] if self.v2_recovery_samples else None
         # Preserve the dashboard's historical timestamp when raw recovery is absent.
         last_reported = source_reported if current_recovery is not None else conditioned_reported
+        if current_recovery is not None:
+            self.last_thermal_estimate = {"pct": round(current_recovery, 1), "reported_at": source_reported,
+                                          "calculated_at": result["calculated_at"]}
+            display_state = "current"
+        elif recovery["quality"] == "stale" and recovery["reason"] in {f"stale_{key}" for key in recovery_keys}:
+            display_state = "last_known" if getattr(self, "last_thermal_estimate", None) else "unavailable"
+        else:
+            self.last_thermal_estimate = None
+            display_state = "unavailable"
+        display = {"state": display_state}
+        if display_state != "unavailable":
+            display.update(self.last_thermal_estimate)
+            display["age_seconds"] = round((now - datetime.fromisoformat(display["reported_at"])).total_seconds())
         recovery_detail = {
+            "display": display,
             "raw_pct": round(recovery["apparent_sensible_recovery_pct"], 1) if recovery["apparent_sensible_recovery_pct"] is not None else None,
             "quality": recovery["quality"], "reason": recovery["reason"],
             "temperatures_c": recovery["temperatures_c"],
